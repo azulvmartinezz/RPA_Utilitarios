@@ -208,9 +208,17 @@ def ingest_to_bigquery(df, project_id=None):
     sistemas = {s for s in df['Sistema'].dropna().unique()}
     is_pase = sistemas == {"Pase"}
 
+    # Supramax por HTTP trae estación-ticket en `Id_Origen` en TODAS sus filas
+    # (desde 2026-09). Con la llave natural, que incluye el ECO, un vehículo
+    # renombrado en el portal entraba duplicado con su nombre nuevo: pasó con
+    # AU-159 -> AU-244 el 2026-11-30. Por `Id_Origen` la carga ya existente
+    # solo cambia de económico. El Excel viejo de Supramax no trae Id_Origen
+    # y sigue por la llave natural.
+    is_supramax_http = sistemas == {"Supramax"} and df['Id_Origen'].notna().all()
+
     # Para Pase usamos un identificador técnico por fila de origen.
     # Para los demás sistemas mantenemos la llave natural previa.
-    if is_pase and df['Id_Origen'].notna().any():
+    if (is_pase and df['Id_Origen'].notna().any()) or is_supramax_http:
         df = df.drop_duplicates(subset=['Id_Origen']).copy()
     else:
         df = df.drop_duplicates(subset=columnas_esperadas).copy()
@@ -231,6 +239,31 @@ def ingest_to_bigquery(df, project_id=None):
             USING `{temp_table}` S
             ON T.Sistema = S.Sistema
                AND T.Id_Origen = S.Id_Origen
+            WHEN NOT MATCHED THEN
+              INSERT (ECO, Fecha, Concepto, Tipo, Cantidad, Importe, Sistema, Empresa, Id_Origen, Archivo_Origen)
+              VALUES (S.ECO, CAST(S.Fecha AS DATE), S.Concepto, S.Tipo, S.Cantidad, S.Importe, S.Sistema, S.Empresa, S.Id_Origen, S.Archivo_Origen)
+        """
+    elif is_supramax_http:
+        # Mismo Id_Origen = misma carga: si el portal la reporta con otro
+        # económico, se corrige en vez de insertarla otra vez. Las filas viejas
+        # sin Id_Origen (Excel, hasta 2026-09) siguen cruzando por la llave
+        # natural, para que volver a cargar septiembre no las duplique.
+        merge_sql = f"""
+            MERGE `{table_id}` T
+            USING `{temp_table}` S
+            ON T.Sistema = S.Sistema
+               AND (
+                    T.Id_Origen = S.Id_Origen
+                 OR (T.Id_Origen IS NULL
+                     AND T.ECO = S.ECO
+                     AND T.Fecha = CAST(S.Fecha AS DATE)
+                     AND T.Concepto = S.Concepto
+                     AND IFNULL(T.Tipo, '') = IFNULL(S.Tipo, '')
+                     AND ABS(IFNULL(T.Cantidad, -1.0) - IFNULL(S.Cantidad, -1.0)) < 0.01
+                     AND ABS(T.Importe - S.Importe) < 0.01)
+               )
+            WHEN MATCHED AND T.Id_Origen = S.Id_Origen AND T.ECO != S.ECO THEN
+              UPDATE SET ECO = S.ECO, Archivo_Origen = S.Archivo_Origen
             WHEN NOT MATCHED THEN
               INSERT (ECO, Fecha, Concepto, Tipo, Cantidad, Importe, Sistema, Empresa, Id_Origen, Archivo_Origen)
               VALUES (S.ECO, CAST(S.Fecha AS DATE), S.Concepto, S.Tipo, S.Cantidad, S.Importe, S.Sistema, S.Empresa, S.Id_Origen, S.Archivo_Origen)
