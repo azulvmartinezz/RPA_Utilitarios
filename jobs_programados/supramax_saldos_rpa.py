@@ -416,6 +416,7 @@ def _guardar_resultados(conexion, resultados) -> dict:
         total_sin_cruce = 0
         total_login_ok = 0
         total_prestaciones = 0
+        total_no_encontradas = 0
 
         for resultado in resultados:
             empresa_nombre = resultado.cuenta.get("Empresa", "?")
@@ -446,6 +447,11 @@ def _guardar_resultados(conexion, resultados) -> dict:
             # falta si de verdad aparece una fila "PRE-" sin tarjeta todavía.
             id_empresa_cuenta: int | None = None
             id_empresa_cuenta_resuelto = False
+
+            # Las tarjetas que esta lectura sí trajo, aunque luego se
+            # descarte su crédito: sirve para marcar, al terminar la cuenta,
+            # las que ya no vienen (ver NO_ENCONTRADO más abajo).
+            vistas: set[tuple[int, int]] = set()
 
             for fila in datos.get("filas", []):
                 # Por TAG, no por idv: ver "CÓMO SE CRUZA..." en el
@@ -478,6 +484,7 @@ def _guardar_resultados(conexion, resultados) -> dict:
                     continue
 
                 id_empresa, id_tarjeta = match
+                vistas.add((id_empresa, id_tarjeta))
 
                 # Celda de crédito vacía en el portal = 0.
                 credito = fila["credito"] if fila["credito"] is not None else Decimal(0)
@@ -536,6 +543,37 @@ def _guardar_resultados(conexion, resultados) -> dict:
                 cursor.execute("RELEASE SAVEPOINT fila_saldo")
                 total_ok += 1
 
+            # La cuenta entró, pero estas tarjetas suyas ya no vienen en el
+            # portal: tag dado de baja, cambiado o movido a otra cuenta. Antes
+            # conservaban el ERROR_LOGIN de algún fallo anterior y la pantalla
+            # culpaba a la contraseña aunque la cuenta se leyera bien (pasó
+            # con OCEÁNICA el 2026-12-02). Se filtra por `nb_cuenta` y no por
+            # empresa: una tarjeta que se mudó a otra cuenta ya trae el nombre
+            # nuevo y no se toca. El saldo se conserva, pero deja de pasar
+            # por fresco. Una cuenta sin ninguna fila se salta: es más
+            # probable una lectura rota que una cuenta vaciada de golpe.
+            if not datos.get("filas"):
+                continue
+
+            cursor.execute(
+                """
+                UPDATE supramax_saldos
+                   SET cl_estatus = 'NO_ENCONTRADO'
+                 WHERE nb_cuenta = %s
+                   AND (id_empresa, id_tarjeta) NOT IN (
+                        SELECT x.id_empresa, x.id_tarjeta
+                          FROM unnest(%s::int[], %s::int[]) AS x(id_empresa, id_tarjeta))
+                """,
+                (
+                    empresa_nombre,
+                    [e for e, _ in vistas],
+                    [t for _, t in vistas],
+                ),
+            )
+            if cursor.rowcount:
+                total_no_encontradas += cursor.rowcount
+                print(f"⚠️ {empresa_nombre}: {cursor.rowcount} tarjeta(s) ya no vienen en el portal -> NO_ENCONTRADO.")
+
         conexion.commit()
 
     print(
@@ -550,6 +588,7 @@ def _guardar_resultados(conexion, resultados) -> dict:
         "total_sin_cruce": total_sin_cruce,
         "total_login_ok": total_login_ok,
         "total_prestaciones": total_prestaciones,
+        "total_no_encontradas": total_no_encontradas,
     }
 
 
