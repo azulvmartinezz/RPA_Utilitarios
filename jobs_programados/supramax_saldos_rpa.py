@@ -296,6 +296,12 @@ def _mapa_tarjetas_supramax(cursor) -> dict[str, tuple[int, int]]:
         SELECT id_empresa, id_tarjeta, nu_foliotarjeta
           FROM tarjetas
          WHERE id_tipotarjeta = ANY(%s)
+           -- Una tarjeta dada de baja no recibe saldos. Con el mismo tag en
+           -- dos empresas ganaba la última leída: el saldo de AU-054 se
+           -- guardaba en una copia sin unidad (2026-12). El orden deja que,
+           -- si quedan duplicados activos, siempre gane la misma.
+           AND COALESCE(sn_activo, TRUE)
+         ORDER BY id_empresa DESC, id_tarjeta DESC
         """,
         (list(TIPOS_TARJETA_SUPRAMAX),),
     )
