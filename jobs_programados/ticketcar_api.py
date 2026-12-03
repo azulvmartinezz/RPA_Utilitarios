@@ -117,6 +117,13 @@ def cargar_secretos() -> dict:
     if del_entorno:
         return {"TICKETCAR_CUENTAS": del_entorno}
 
+    # En el pod el backend no usa Secret Manager: todo viene en el entorno.
+    # Misma regla que `shared/db.py:secretos_del_entorno`.
+    llaves = ("DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD", "DB_DATABASE")
+
+    if os.getenv("SKIP_SECRETS") == "true" or all(os.getenv(k) for k in llaves):
+        return dict(os.environ)
+
     cliente = secretmanager.SecretManagerServiceClient()
     respuesta = cliente.access_secret_version(request={"name": SECRETO})
 

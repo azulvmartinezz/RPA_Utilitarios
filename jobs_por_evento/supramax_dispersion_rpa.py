@@ -54,11 +54,15 @@ la pantalla en vez de un «se aplicará en los próximos minutos» y nada más.
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
+import re
 import sys
 import time
+from datetime import datetime
 from decimal import Decimal
+from urllib.parse import urljoin
 
 from dotenv import load_dotenv
 from selenium.common.exceptions import TimeoutException
@@ -74,7 +78,8 @@ from shared.db import conectar_postgres  # noqa: E402
 from shared.diagnostico import guardar_diagnostico  # noqa: E402
 from shared.numeros import a_decimal  # noqa: E402
 from shared.credenciales import resolver_cuentas  # noqa: E402
-from shared.pool_navegadores import ejecutar_en_paralelo  # noqa: E402
+from shared.pool_navegadores import ResultadoCuenta, ejecutar_en_paralelo  # noqa: E402
+from shared.supramax_http import LoginRechazado, entrar, nueva_sesion, salir  # noqa: E402
 from shared.supramax_login import iniciar_sesion  # noqa: E402
 
 load_dotenv()
@@ -189,7 +194,7 @@ def _motivo_legible(error: Exception, job: dict) -> str:
     idv = job["id_vehiculosupramax"]
     texto = str(error)
 
-    if isinstance(error, TimeoutException):
+    if isinstance(error, (TimeoutException, FormularioNoEncontrado)):
         return (
             f"El portal no mostró el formulario de crédito de la unidad {idv}. "
             "Puede que ya no exista en Supramax, que la cuenta no la tenga "
@@ -516,6 +521,273 @@ def _verificar_dispersion(
         time.sleep(ESPERA_VERIFICACION_SEG)
 
     return None
+
+
+# =============================================================================
+# 2b. La misma recarga por HTTP, sin navegador (desde 2026-11-10)
+# =============================================================================
+#
+# El formulario de asignación (`reg_crdveh`) es un Zebra_Form sin nada que
+# exija navegador: el `submissionId` y el sello `timer_reg_crdveh` vienen en el
+# HTML desde el servidor, el honeypot `response_reg_crdveh` va vacío y la única
+# cookie es la de sesión. Se comprobó leyendo el formulario real de AU-223.
+#
+# Con Chrome una recarga de $1 tardaba ~3 min en el pod (70 s en arrancar
+# Chrome, 50 s el login); así, segundos. Chrome queda como respaldo con
+# SUPRAMAX_DISPERSION_MODO=chrome.
+#
+# NUNCA SE REINTENTA A CIEGAS DESPUÉS DEL POST
+#
+# Si el POST salió y no se pudo confirmar el saldo, el job se cierra FALLIDO
+# sin reintento y lo dice: no hay forma de saber si el portal ya sumó, y
+# reintentar podría cobrar dos veces. Con Chrome se reintentaba; aquí no.
+
+ESPERA_HTTP = 60
+# `http` (por omisión) o `chrome`, el respaldo de siempre.
+MODO = os.getenv("SUPRAMAX_DISPERSION_MODO", "http").strip().lower()
+# Zebra_Form toma por bot un formulario enviado demasiado rápido después de
+# servirse (eso es el `timer_`). El login se manda al instante sin problema;
+# esto es margen.
+ESPERA_ANTES_DE_ENVIAR = float(os.getenv("SUPRAMAX_DISPERSION_ESPERA_ENVIO", "3"))
+SESION_CADUCADA = "Su sesion de usuario ha caducado"
+# Lo que contesta el portal al aceptar el POST (primera prueba real, AU-223
+# $1, 2026-11-10). Solo se anota: la confirmación es releer el saldo.
+ACEPTADO = "El proceso se realiz"
+BOTON_SUMAR = "btn_addcrdveh"
+
+
+class FormularioNoEncontrado(RuntimeError):
+    """El portal no devolvió el formulario de crédito de la unidad."""
+
+
+class EnviadoSinConfirmar(RuntimeError):
+    """El POST salió (o pudo salir) y el saldo no se pudo confirmar."""
+
+
+def _leer_formulario(sesion, base_url: str, idv: str) -> dict:
+    """GET de la pantalla de asignación de una unidad: los campos del
+    formulario, a dónde se envía, el saldo actual y el crédito por asignar."""
+    url = f"{base_url}intmain.php?nd=1&ad=crd&idv={idv}"
+    respuesta = sesion.get(url, timeout=ESPERA_HTTP)
+    respuesta.raise_for_status()
+    pagina = respuesta.content.decode("latin1")
+
+    if SESION_CADUCADA in pagina:
+        raise FormularioNoEncontrado("la sesión del portal caducó")
+
+    forma = re.search(r'<form[^>]*\bid="reg_crdveh"[^>]*>(.*?)</form>', pagina, re.S)
+
+    if not forma:
+        raise FormularioNoEncontrado(f"sin formulario de crédito para la unidad {idv}")
+
+    accion = re.search(r'action="([^"]+)"', forma.group(0))
+    campos: dict[str, str] = {}
+
+    for etiqueta in re.finditer(r"<input\b[^>]*>", forma.group(1)):
+        tag = etiqueta.group(0)
+        nombre = re.search(r'name="([^"]+)"', tag)
+        tipo = re.search(r'type="([^"]+)"', tag)
+
+        if not nombre or (tipo and tipo.group(1).lower() in ("submit", "reset")):
+            continue
+
+        valor = re.search(r'value="([^"]*)"', tag)
+        campos[nombre.group(1)] = html_lib.unescape(valor.group(1)) if valor else ""
+
+    boton = re.search(
+        rf'<input\b[^>]*name="{BOTON_SUMAR}"[^>]*value="([^"]*)"', forma.group(1)
+    )
+
+    if "submissionId" not in campos or not boton:
+        raise FormularioNoEncontrado(
+            f"el formulario de la unidad {idv} no trae el token o el botón de sumar"
+        )
+
+    por_asignar = re.search(
+        r"disponible por asignar.*?</td>\s*<td[^>]*>.*?</td>\s*<td[^>]*>(.*?)</td>",
+        pagina,
+        re.S,
+    )
+
+    return {
+        "accion": urljoin(base_url, html_lib.unescape(accion.group(1)))
+        if accion
+        else url,
+        "campos": campos,
+        "boton": html_lib.unescape(boton.group(1)),
+        "saldo": a_decimal(campos.get("vehsaldo")),
+        "por_asignar": a_decimal(re.sub(r"<[^>]+>", "", por_asignar.group(1)))
+        if por_asignar
+        else None,
+    }
+
+
+def _guardar_respuesta(descargas_dir: str, idv: str, contenido: bytes) -> None:
+    """La respuesta del POST, para revisar qué contestó el portal. Nunca truena."""
+    try:
+        nombre = f"dispersion_http_{idv}_{datetime.now():%Y%m%d_%H%M%S}.html"
+        with open(os.path.join(descargas_dir, nombre), "wb") as archivo:
+            archivo.write(contenido)
+    except OSError:
+        pass
+
+
+def _dispersar_job_http(
+    sesion, base_url: str, job: dict, progreso: Progreso, descargas_dir: str
+) -> Decimal:
+    """Lee el formulario, revisa el crédito, envía «Sumar crédito» y confirma
+    releyendo el saldo. Regresa el saldo confirmado por el portal."""
+    idv = job["id_vehiculosupramax"]
+    importe = job["im_importe"]
+
+    progreso.paso(
+        job["id_job"], "NAVEGANDO", f"Buscando la unidad {idv} en la asignación de créditos"
+    )
+    formulario = _leer_formulario(sesion, base_url, idv)
+    saldo_antes = formulario["saldo"]
+
+    if saldo_antes is None:
+        raise FormularioNoEncontrado(f"no se pudo leer el saldo de la unidad {idv}")
+
+    por_asignar = formulario["por_asignar"]
+
+    if por_asignar is not None and por_asignar < importe:
+        raise CreditoInsuficiente(
+            f"La cuenta tiene ${por_asignar} de crédito disponible por asignar "
+            f"y esta recarga es de ${importe}. El saldo de la cuenta no es lo "
+            "mismo: hay que pasarlo a crédito asignable en el portal de "
+            "Supramax antes de que el robot pueda repartirlo."
+        )
+
+    progreso.paso(
+        job["id_job"],
+        "IMPORTE",
+        f"Unidad encontrada (saldo actual ${saldo_antes}). Capturando ${importe}",
+    )
+
+    datos = dict(formulario["campos"])
+    datos["importe"] = str(importe)
+    datos[BOTON_SUMAR] = formulario["boton"]
+    # El honeypot de Zebra_Form: un bot que lo llena se delata.
+    for nombre in list(datos):
+        if nombre.startswith("response_"):
+            datos[nombre] = ""
+
+    time.sleep(ESPERA_ANTES_DE_ENVIAR)
+
+    progreso.paso(job["id_job"], "APLICANDO", f"Enviando «Sumar crédito» por ${importe}")
+
+    # Desde aquí el dinero pudo haberse movido: cualquier falla se cierra sin
+    # reintento (ver arriba).
+    try:
+        respuesta = sesion.post(
+            formulario["accion"],
+            # La página es latin1: se manda igual («Sumar crédito»).
+            data={k: v.encode("latin1", "replace") for k, v in datos.items()},
+            timeout=ESPERA_HTTP,
+        )
+        _guardar_respuesta(descargas_dir, idv, respuesta.content)
+        print(
+            f"Portal tras el POST de la unidad {idv}: "
+            f"{'aceptado' if ACEPTADO in respuesta.content.decode('latin1') else 'sin el mensaje de éxito'}."
+        )
+    except Exception as error:  # noqa: BLE001
+        print(f"⚠️ El POST de la unidad {idv} falló: {error}; se verifica igual.")
+
+    progreso.paso(
+        job["id_job"], "VERIFICANDO", "Releyendo el saldo de la tarjeta para confirmar que subió"
+    )
+    esperado = saldo_antes + importe
+
+    for _ in range(INTENTOS_VERIFICACION):
+        try:
+            saldo = _leer_formulario(sesion, base_url, idv)["saldo"]
+        except Exception:  # noqa: BLE001
+            saldo = None
+
+        if saldo is not None and abs(saldo - esperado) <= TOLERANCIA_CENTAVOS:
+            return saldo
+
+        time.sleep(ESPERA_VERIFICACION_SEG)
+
+    raise EnviadoSinConfirmar(
+        f"Se envió la recarga de ${importe} a la unidad {idv}, pero el saldo no "
+        f"subió de ${saldo_antes} a ${esperado} al releerlo. Revisa el saldo en "
+        "el portal de Supramax antes de volver a pedirla: no se reintenta sola "
+        "para no cobrar dos veces."
+    )
+
+
+def _procesar_grupo_http(grupo: dict, base_url: str, descargas_dir: str) -> dict:
+    """Lo mismo que `_procesar_grupo`, por HTTP: un login por cuenta y sus
+    recargas en fila."""
+    cuenta = grupo["cuenta"]
+    nombre_cuenta = cuenta.get("Empresa") or cuenta.get("Usuario")
+    progreso = Progreso()
+    sesion = nueva_sesion()
+
+    try:
+        for job in grupo["jobs"]:
+            progreso.paso(
+                job["id_job"], "LOGIN", f"Entrando al portal de Supramax con la cuenta {nombre_cuenta}"
+            )
+
+        try:
+            entrar(sesion, cuenta)
+        except LoginRechazado:
+            return {"login_ok": False, "resultados": []}
+
+        resultados = []
+
+        for job in grupo["jobs"]:
+            try:
+                saldo = _dispersar_job_http(sesion, base_url, job, progreso, descargas_dir)
+                resultados.append(
+                    {"job": job, "exito": True, "saldo_confirmado": saldo, "error": None}
+                )
+            except (CreditoInsuficiente, EnviadoSinConfirmar) as error:
+                resultados.append(
+                    {
+                        "job": job,
+                        "exito": False,
+                        "saldo_confirmado": None,
+                        "error": str(error),
+                        "sin_reintento": True,
+                    }
+                )
+            except Exception as error:  # noqa: BLE001
+                # Antes del POST: no se movió dinero, se puede reintentar.
+                resultados.append(
+                    {
+                        "job": job,
+                        "exito": False,
+                        "saldo_confirmado": None,
+                        "error": _motivo_legible(error, job),
+                    }
+                )
+
+        return {"login_ok": True, "resultados": resultados}
+    finally:
+        salir(sesion)
+        progreso.cerrar()
+
+
+def _correr_grupos_http(grupos: list[dict], base_url: str, descargas_dir: str) -> list:
+    """En fila: son pocas recargas por corrida y cada una tarda segundos."""
+    resultados = []
+
+    for grupo in grupos:
+        try:
+            resultados.append(
+                ResultadoCuenta(
+                    cuenta=grupo,
+                    resultado=_procesar_grupo_http(grupo, base_url, descargas_dir),
+                )
+            )
+        except Exception as error:  # noqa: BLE001
+            resultados.append(ResultadoCuenta(cuenta=grupo, error=str(error)))
+
+    return resultados
 
 
 def _procesar_grupo(driver, grupo: dict, base_url: str, descargas_dir: str) -> dict:
@@ -883,16 +1155,19 @@ def main() -> int:
         if not grupos_a_correr:
             return 0
 
-        resultados = ejecutar_en_paralelo(
-            cuentas=grupos_a_correr,
-            max_workers=max_workers,
-            funcion_por_cuenta=lambda driver, grupo: _procesar_grupo(
-                driver, grupo, base_url, descargas_dir
-            ),
-            perfil_base=perfil_base,
-            headless=headless,
-            descargas_dir=descargas_dir,
-        )
+        if MODO == "chrome":
+            resultados = ejecutar_en_paralelo(
+                cuentas=grupos_a_correr,
+                max_workers=max_workers,
+                funcion_por_cuenta=lambda driver, grupo: _procesar_grupo(
+                    driver, grupo, base_url, descargas_dir
+                ),
+                perfil_base=perfil_base,
+                headless=headless,
+                descargas_dir=descargas_dir,
+            )
+        else:
+            resultados = _correr_grupos_http(grupos_a_correr, base_url, descargas_dir)
 
         _actualizar_jobs(conexion, resultados, intentos_maximos)
     finally:

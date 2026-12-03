@@ -13,7 +13,12 @@ from selenium.common.exceptions import TimeoutException
 from twocaptcha import TwoCaptcha
 import undetected_chromedriver as uc
 
-from shared.navegador import resolver_binario, version_mayor
+from shared.navegador import (
+    argumentos_extra,
+    chromedriver_sistema,
+    resolver_binario,
+    version_mayor,
+)
 
 # Cargar variables de entorno
 load_dotenv()
@@ -842,6 +847,9 @@ def main(backfill_mode=False, meses_objetivo=None, start_from=0, only_tags=False
     # binario también se resuelve, porque undetected_chromedriver no trae el
     # descubrimiento de Selenium Manager y en una máquina sin Chrome instalado
     # falla con «Binary Location Must be a String».
+    for argumento in argumentos_extra():
+        chrome_options.add_argument(argumento)
+
     binario = resolver_binario()
     if binario:
         chrome_options.binary_location = binario
@@ -851,6 +859,7 @@ def main(backfill_mode=False, meses_objetivo=None, start_from=0, only_tags=False
         options=chrome_options,
         user_data_dir=profile_path,
         browser_executable_path=binario,
+        driver_executable_path=chromedriver_sistema(),
         version_main=version_mayor(binario),
     )
     

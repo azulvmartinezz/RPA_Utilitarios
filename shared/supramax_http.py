@@ -11,8 +11,10 @@ saldos con 3 Chrome en paralelo llegó a 2,753 MB (32 procesos); por HTTP, el
 proceso entero de Python, 155 MB. El pod de test tiene 1 GB y se reiniciaba
 por memoria cada vez que alguien pedía «Actualizar Supramax».
 
-La dispersión sí sigue en Chrome: su formulario genera por JavaScript un
-token anti-bot (`submissionId`) y mueve dinero real.
+La dispersión también va por HTTP desde 2026-11-10: se creía que su
+`submissionId` lo generaba JavaScript, pero viene en el HTML desde el
+servidor (ver `supramax_dispersion_rpa._dispersar_job_http`). Chrome queda
+de respaldo con SUPRAMAX_DISPERSION_MODO=chrome.
 """
 
 from __future__ import annotations

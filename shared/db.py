@@ -31,9 +31,40 @@ SECRETO_CONTROL_VEHICULAR = os.getenv(
 )
 
 
+LLAVES_BASE = ("DB_HOST", "DB_PORT", "DB_USERNAME", "DB_PASSWORD", "DB_DATABASE")
+
+
+def secretos_del_entorno() -> dict | None:
+    """La configuración que ya trae el entorno, cuando el backend no usa
+    Secret Manager.
+
+    En el clúster el backend corre con `SKIP_SECRETS=true`: DevOps le inyecta
+    las llaves como variables de entorno y nunca lee el secreto. Los robots
+    que lanza `JobsService` heredan ese entorno completo, así que lo que
+    necesitan ya está ahí. Pedir el secreto por su cuenta los mandaba al de
+    localhost de desarrollo, que la cuenta del pod no puede leer: 403 a los
+    17 s, sin tomar el pedido (2026-11-10).
+
+    Basta con que el entorno traiga la conexión a la base: así no depende de
+    cómo se llame la bandera en el despliegue. En la Mac (launchd) esas
+    variables no existen y se sigue leyendo el secreto.
+    """
+    if os.getenv("SKIP_SECRETS") == "true" or all(
+        os.getenv(llave) for llave in LLAVES_BASE
+    ):
+        return dict(os.environ)
+
+    return None
+
+
 def cargar_secretos() -> dict:
     """El secreto compartido con `control-vehicular`: credenciales de FleetUp,
     de la base, etc. Se filtra aquí solo lo que hace falta para conectar."""
+    del_entorno = secretos_del_entorno()
+
+    if del_entorno is not None:
+        return del_entorno
+
     cliente = secretmanager.SecretManagerServiceClient()
     respuesta = cliente.access_secret_version(
         request={"name": SECRETO_CONTROL_VEHICULAR}

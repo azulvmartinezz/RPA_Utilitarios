@@ -104,7 +104,12 @@ if RAIZ_PROYECTO not in sys.path:
     sys.path.insert(0, RAIZ_PROYECTO)
 
 from shared.db import conectar_postgres  # noqa: E402
-from shared.navegador import resolver_binario, version_mayor  # noqa: E402
+from shared.navegador import (  # noqa: E402
+    argumentos_extra,
+    chromedriver_sistema,
+    resolver_binario,
+    version_mayor,
+)
 from shared.numeros import a_decimal  # noqa: E402
 
 load_dotenv()
@@ -172,6 +177,8 @@ def abrir_driver_desechable() -> Iterator:
     if LIBROAZUL_HEADLESS:
         opciones.add_argument("--headless=new")
     opciones.add_argument("--window-size=1920,1080")
+    for argumento in argumentos_extra():
+        opciones.add_argument(argumento)
 
     binario = resolver_binario()
     if binario:
@@ -181,6 +188,7 @@ def abrir_driver_desechable() -> Iterator:
         options=opciones,
         user_data_dir=perfil_dir,
         browser_executable_path=binario,
+        driver_executable_path=chromedriver_sistema(),
         version_main=version_mayor(binario),
     )
     try:
